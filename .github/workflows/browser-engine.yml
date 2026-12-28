@@ -1,0 +1,154 @@
+name: Edge headless browser compatibility
+on:
+  push:
+    paths:
+      - '.github/workflows/browser-engine.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bookmarklet-smoke-test:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Test Edge bookmark recognition and JavaScript URL execution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $edge = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft\Edge\Application\msedge.exe'
+          if (!(Test-Path $edge)) { throw 'Edge executable missing from runner image' }
+          Write-Host "Edge: $((Get-Item $edge).VersionInfo.ProductVersion)"
+          Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
+          $temp = Join-Path $env:RUNNER_TEMP 'bookmarklet-smoke-test'
+          $env:LOCALAPPDATA = Join-Path $temp 'isolated-local-appdata'
+          $profileRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data'
+          $defaultProfile = Join-Path $profileRoot 'Default'
+          $backups = Join-Path $temp 'backup'
+          New-Item -ItemType Directory -Force -Path $defaultProfile,$backups | Out-Null
+          $target = Join-Path $defaultProfile 'Bookmarks'
+          $source = Join-Path $backups 'Edge-Bookmarks.json'
+          $marker = 'BOOKMARKLET_SMOKE_PASSED'
+          $bookmarkName = 'Bookmarklet compatibility test'
+          $bookmarkUrl = "javascript:void(document.title='$marker')"
+          function New-Node([string]$Name,[string]$Url,[string]$Id) {
+            [ordered]@{
+              date_added = '13300000000000000'
+              date_last_used = '0'
+              guid = [guid]::NewGuid().ToString()
+              id = $Id
+              name = $Name
+              type = 'url'
+              url = $Url
+            }
+          }
+          function New-Root([string]$Name,[string]$Id,[object[]]$Kids) {
+            [ordered]@{
+              children = @($Kids)
+              date_added = '13300000000000000'
+              date_last_used = '0'
+              date_modified = '13300000000000000'
+              guid = [guid]::NewGuid().ToString()
+              id = $Id
+              name = $Name
+              type = 'folder'
+            }
+          }
+          function New-Backup([object[]]$Kids) {
+            [ordered]@{
+              roots = [ordered]@{
+                bookmark_bar = (New-Root 'Favorites bar' '1' $Kids)
+                other = (New-Root 'Other favorites' '2' @())
+                synced = (New-Root 'Mobile favorites' '3' @())
+              }
+              version = 1
+            } | ConvertTo-Json -Depth 30
+          }
+          New-Backup @((New-Node 'Old test bookmark' 'https://example.com/' '4')) | Set-Content -LiteralPath $target -Encoding utf8
+          New-Backup @((New-Node $bookmarkName $bookmarkUrl '4')) | Set-Content -LiteralPath $source -Encoding utf8
+          $upstream = Join-Path $temp 'BookMarkToolv5.ps1'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/hov172/PS-Bookmark-Backup-Tool/f3abb375b9ecb45970a59a0763ae2889f8265981/BookMarkToolv5.ps1' -OutFile $upstream
+          & pwsh -NoProfile -File $upstream -Silent -Action Import -Edge -TargetPath $backups
+          if ($LASTEXITCODE -ne 0) { throw "Upstream import exited $LASTEXITCODE" }
+          if ((Get-FileHash $target).Hash -ne (Get-FileHash $source).Hash) { throw 'Native bookmark restore did not copy the expected backup' }
+          $imported = Get-Content -LiteralPath $target -Raw | ConvertFrom-Json
+          $found = $imported.roots.bookmark_bar.children | Where-Object name -eq $bookmarkName
+          if ($found.url -ne $bookmarkUrl) { throw 'JavaScript URL was changed by the restore tool' }
+          Write-Host 'RESULT_NATIVE_IMPORT=PASS'
+          Write-Host 'RESULT_JAVASCRIPT_URL_PRESERVED=PASS'
+          Write-Host "RESULT_OLD_BOOKMARK_OVERWRITTEN=$(-not ($imported.roots.bookmark_bar.children.name -contains 'Old test bookmark'))"
+
+          $driverExe = Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe'
+          if (!(Test-Path $driverExe)) { throw 'Edge WebDriver missing from runner image' }
+          $port = 9515
+          $driver = Start-Process -FilePath $driverExe -ArgumentList "--port=$port" -PassThru
+          $endpoint = "http://127.0.0.1:$port"
+          $sid = $null
+          function WebDriver-Request([string]$Method,[string]$Path,$Body) {
+            $params = @{Method=$Method; Uri="$endpoint$Path"; TimeoutSec=30}
+            if ($null -ne $Body) { $params.ContentType = 'application/json'; $params.Body = ConvertTo-Json $Body -Depth 20 -Compress }
+            Invoke-RestMethod @params
+          }
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 20; $i++) {
+              try { $null = WebDriver-Request GET '/status' $null; $ready = $true; break } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (!$ready) { throw 'WebDriver did not become available' }
+            $session = WebDriver-Request POST '/session' @{
+              capabilities = @{alwaysMatch = @{
+                browserName = 'MicrosoftEdge'
+                'ms:edgeOptions' = @{args=@('--headless=new','--disable-gpu','--no-first-run',"--user-data-dir=$profileRoot")}
+              }}
+            }
+            $sid = $session.value.sessionId
+            $base = "/session/$sid"
+            $null = WebDriver-Request POST "$base/url" @{url='edge://favorites/'}
+            $recognized = $false
+            $script = @'
+          const out = [];
+          const scan = (n) => {
+            if (!n) return;
+            if (n.nodeType === 3) out.push(n.textContent);
+            if (n.nodeType === 1) {
+              for (const a of ['aria-label', 'title', 'href']) {
+                if (n.hasAttribute(a)) out.push(n.getAttribute(a));
+              }
+              if (n.shadowRoot) scan(n.shadowRoot);
+            }
+            for (const c of n.childNodes || []) scan(c);
+          };
+          scan(document.body);
+          return out.join('\n');
+          '@
+            for ($i=0; $i -lt 10; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $state = WebDriver-Request POST "$base/execute/sync" @{script=$script;args=@()}
+                if ([string]$state.value -like "*$bookmarkName*") { $recognized = $true; break }
+              } catch {
+                Write-Host "Favorites UI inspection unavailable: $($_.Exception.Message)"
+                break
+              }
+            }
+            Write-Host "RESULT_EDGE_FAVORITES_UI_RECOGNIZED=$recognized"
+
+            # This tests the exact restored JavaScript URL in a normal web page,
+            # not a native browser toolbar button (headless mode has no toolbar).
+            $html = Join-Path $temp 'smoke.html'
+            $escapedUrl = [System.Net.WebUtility]::HtmlEncode([string]$found.url)
+            $page = '<!doctype html><html><head><title>Bookmarklet smoke baseline</title></head><body><a id="test" href="' + $escapedUrl + '">Run isolated compatibility test</a></body></html>'
+            $page | Set-Content -LiteralPath $html -Encoding utf8
+            $null = WebDriver-Request POST "$base/url" @{url=([Uri]$html).AbsoluteUri}
+            $element = WebDriver-Request POST "$base/element" @{using='css selector';value='#test'}
+            $elementId = $element.value.'element-6066-11e4-a52e-4f735466cecf'
+            $null = WebDriver-Request POST "$base/element/$elementId/click" @{}
+            $title = (WebDriver-Request GET "$base/title" $null).value
+            Write-Host "RESULT_BROWSER_TITLE=$title"
+            if ($title -ne $marker) { throw "Restored URL did not execute in browser: $title" }
+            Write-Host 'RESULT_BROWSER_JAVASCRIPT_URL_EXECUTION=PASS'
+            Write-Host 'RESULT_NATIVE_BOOKMARK_TOOLBAR_CLICK=NOT_TESTABLE_HEADLESS'
+            Add-Content $env:GITHUB_STEP_SUMMARY "Native import: PASS. Favorites UI recognizes restored bookmark: $recognized. Exact JavaScript URL executed via a test-page link: PASS. Native toolbar click: unverified (headless browser)."
+          } finally {
+            if ($sid) { try { $null = WebDriver-Request DELETE "/session/$sid" $null } catch { Write-Warning $_ } }
+            if (!$driver.HasExited) { Stop-Process -Id $driver.Id -Force -ErrorAction SilentlyContinue }
+          }
